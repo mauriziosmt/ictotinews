@@ -538,7 +538,7 @@ def parse_drupal_albo(soup: BeautifulSoup, base_url: str) -> list[dict]:
     for row in main.select("table tbody tr"):
         title_cell = row.select_one("td.views-field-title")
         link_tag = title_cell.find("a", href=True) if title_cell else None
-        if link_tag is None or "/albo-pretorio/" not in link_tag["href"]:
+        if link_tag is None:
             continue
 
         full_url = urljoin(base_url, link_tag["href"]).split("?")[0]
