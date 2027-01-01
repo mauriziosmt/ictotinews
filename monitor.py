@@ -34,7 +34,7 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin
@@ -166,6 +166,11 @@ INFANZIA_KEYWORDS = [
 
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state/last_seen.json"))
 STATE_MAX_PER_SECTION = 300  # tetto per evitare crescita illimitata del file
+
+# Albo online: un atto sconosciuto ma in pubblicazione da più di N giorni non è
+# una novità (vedi split_stale_items) e viene marcato come noto senza notifica.
+ALBO_MAX_AGE_DAYS = 15
+ALBO_MAX_PAGES = 15  # limite di sicurezza sulla paginazione
 
 # Chiavi del vecchio formato piatto (solo IC Toti), usate per la migrazione
 LEGACY_INSTITUTE = "ictoti"
@@ -533,7 +538,7 @@ def parse_drupal_albo(soup: BeautifulSoup, base_url: str) -> list[dict]:
     for row in main.select("table tbody tr"):
         title_cell = row.select_one("td.views-field-title")
         link_tag = title_cell.find("a", href=True) if title_cell else None
-        if link_tag is None or "/albo-pretorio/" not in link_tag["href"]:
+        if link_tag is None:
             continue
 
         full_url = urljoin(base_url, link_tag["href"]).split("?")[0]
@@ -566,6 +571,85 @@ def parse_drupal_albo(soup: BeautifulSoup, base_url: str) -> list[dict]:
         })
 
     return items
+
+
+def fetch_drupal_albo(list_url: str, base_url: str) -> list[dict] | None:
+    """
+    Legge TUTTE le pagine dell'Albo (?page=0, 1, ...). Limitarsi alla prima
+    farebbe perdere gli atti quando ne vengono caricati più di una pagina tra
+    un run e l'altro. Ci si ferma alla prima pagina più corta della pagina 1 o
+    senza atti nuovi (Drupal può riproporre l'ultima se si va oltre la fine).
+    Ritorna None solo se non risponde la prima pagina: se ne manca una
+    successiva si lavora su quanto raccolto, il resto si recupera al prossimo run.
+    """
+    items = []
+    seen_keys = set()
+    page_size = 0
+
+    for page in range(ALBO_MAX_PAGES):
+        soup = fetch_html(list_url if page == 0 else f"{list_url}?page={page}")
+        if soup is None:
+            if page == 0:
+                return None
+            logger.warning("Albo: pagina %d non disponibile, uso le precedenti", page + 1)
+            break
+
+        page_items = parse_drupal_albo(soup, base_url)
+        if page == 0:
+            page_size = len(page_items)
+
+        fresh = [it for it in page_items if it["key"] not in seen_keys]
+        if not fresh:
+            break
+        items.extend(fresh)
+        seen_keys.update(it["key"] for it in fresh)
+
+        if len(page_items) < page_size:
+            break
+        time.sleep(1)  # piccola pausa, non bombardare il sito
+    else:
+        logger.warning("Albo: raggiunto il limite di %d pagine", ALBO_MAX_PAGES)
+
+    return items
+
+
+ITALIAN_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"),
+        start=1,
+    )
+}
+
+
+def parse_publication_start(publication: str) -> date | None:
+    """'dal Gio, 3 Set 2026 al Mar, 31 Ago 2027' -> date(2026, 9, 3)."""
+    match = re.search(r"\bdal\s+(?:\w+,?\s+)?(\d{1,2})\s+(\w{3})\w*\s+(\d{4})", publication, re.IGNORECASE)
+    if match is None:
+        return None
+    month = ITALIAN_MONTHS.get(match.group(2).lower())
+    if month is None:
+        return None
+    try:
+        return date(int(match.group(3)), month, int(match.group(1)))
+    except ValueError:
+        return None
+
+
+def split_stale_items(items: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    Divide gli atti in (da notificare, vecchi). Un atto può essere sconosciuto
+    allo stato pur non essendo nuovo, es. pubblicato prima che si leggessero
+    tutte le pagine. Se la data non è leggibile l'atto si notifica: meglio un
+    messaggio di troppo che uno perso.
+    """
+    today = datetime.now(LOCAL_TZ).date()
+    to_notify, stale = [], []
+    for item in items:
+        start = parse_publication_start(item.get("publication", ""))
+        is_stale = start is not None and (today - start).days > ALBO_MAX_AGE_DAYS
+        (stale if is_stale else to_notify).append(item)
+    return to_notify, stale
 
 
 # --------------------------------------------------------------------------
@@ -660,6 +744,8 @@ def collect_items(inst: dict, cfg: dict) -> list[dict] | None:
     kind = cfg["kind"]
     if kind == "rss":
         return fetch_rss(cfg["feed_url"])
+    if kind == "drupal_albo":
+        return fetch_drupal_albo(cfg["list_url"], inst["base_url"])
 
     soup = fetch_html(cfg["list_url"])
     if soup is None:
@@ -668,8 +754,6 @@ def collect_items(inst: dict, cfg: dict) -> list[dict] | None:
         return parse_drupal_list(soup, cfg, inst["base_url"])
     if kind == "drupal_eventi":
         return parse_drupal_eventi(soup, inst["base_url"])
-    if kind == "drupal_albo":
-        return parse_drupal_albo(soup, inst["base_url"])
     raise ValueError(f"Tipo di sezione sconosciuto: {kind}")
 
 
@@ -770,6 +854,12 @@ def process_section(inst: dict, chat: str | None, section_key: str, inst_state: 
     if not new_items:
         logger.info("[%s]   nessuna novità (%d elementi in lista, già tutti noti)", inst["short"], len(items))
         return 0
+
+    if cfg["kind"] == "drupal_albo":
+        new_items, stale_items = split_stale_items(new_items)
+        for item in stale_items:
+            inst_state.setdefault(section_key, []).append(item["key"])
+            logger.info("[%s]   atto non recente, segnato come noto senza notifica: %s", inst["short"], item["title"])
 
     # Notifica dal più vecchio al più recente, così l'ordine in chat è cronologico
     new_items.reverse()

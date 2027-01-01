@@ -35,6 +35,8 @@ sezione:
 }
 ```
 
+- Dell'Albo online dell'IC Toti si leggono tutte le pagine. Un atto sconosciuto ma in
+  pubblicazione da più di 15 giorni (`ALBO_MAX_AGE_DAYS`) viene segnato come noto senza notifica.
 - Per l'IC Toti la chiave è l'URL della pagina; per la De Gasperi è il `guid`
   del post WordPress (contiene l'ID del post, quindi non cambia se viene
   modificato il titolo).
